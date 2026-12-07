@@ -12,10 +12,12 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from ultralytics import YOLO
 from huggingface_hub import hf_hub_download
+from concurrent.futures import ThreadPoolExecutor
 
 from auth.authroute import router as authrouter 
 from client.clientroute import router as clientrouter
 from admin.adminroute import router as adminrouter
+from blockchain.decentralised_pipeline import process_and_anchor_evidence
 
 app=FastAPI(title="CIPHER")
 
@@ -54,6 +56,7 @@ cooldowntime=5
 os.makedirs("incidents", exist_ok=True)
 
 rawframequeue=queue.Queue(maxsize=1)
+decentralizedworker=ThreadPoolExecutor(max_workers=2)
 
 '''modelpath=hf_hub_download(repo_id="Subh775/Threat-Detection-YOLOv8n", filename="weights/best.pt")
 model=YOLO(modelpath)    #initializing model'''
@@ -127,6 +130,24 @@ def dispatchalert(payload: dict):
     global maineventloop
     if maineventloop is not None and maineventloop.is_running():
         asyncio.run_coroutine_threadsafe(alertmanager.broadcast(payload), maineventloop)
+
+import traceback
+
+def safe_decentralized_worker(file_path: str):
+    """Safely executes the blockchain pipeline and forces errors to print."""
+    print(f"[CIPHER] Background thread picked up file: {file_path}", flush=True)
+    try:
+        if not os.path.exists(file_path):
+            print(f"[CIPHER Error] File not found on disk: {file_path}", flush=True)
+            return
+
+        # Explicitly flush stdout so prints appear instantly
+        print(f"[CIPHER] Calling process_and_anchor_evidence...", flush=True)
+        cid = process_and_anchor_evidence(file_path)
+        print(f"[CIPHER] Worker successfully finished with CID: {cid}", flush=True)
+    except Exception as e:
+        print(f"\n[CIPHER Pipeline CRASHED in Background Thread]:", flush=True)
+        traceback.print_exc()
 
 #Producer Thread: Pulls frames from the camera and places them onto the queue
 def streamreaderthread():
@@ -289,13 +310,17 @@ def inferenceworkerthread():
                 posteventcounter=posteventcounter+1
 
             if posteventcounter>=posteventframes:   #when the post event queue is full, stop the recording
+                completedpath=activeincidentpath
                 videowriter.release()
                 isrecording=False
                 consecutivehits=0                   #reset hit counter
                 lastrecordingendtime=time.time()    
                 framebuffer.clear()
                 print("Post Event Recording Compelete")
-                activeincidentpath=None
+
+                if completedpath and os.path.exists(completedpath):
+                    decentralizedworker.submit(safe_decentralized_worker, completedpath)
+                    print(f"Decentralized Worker Active- Uploading {completedpath} to IPFS")
 
         #compressing video frames to JPEG Images
         _,buffer=cv2.imencode('.jpg',labelledframe)
