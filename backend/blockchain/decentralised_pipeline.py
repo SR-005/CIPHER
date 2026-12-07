@@ -1,7 +1,7 @@
 import os
 from dotenv import load_dotenv
-from ipfs_handler import IPFSManager
-from blockchain_handler import BlockchainManager
+from blockchain.ipfs_handler import IPFSManager
+from blockchain.blockchain_handler import BlockchainManager
 
 # Load keys securely from .env file
 load_dotenv()
