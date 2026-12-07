@@ -11,8 +11,8 @@ from ultralytics import YOLO
 from huggingface_hub import hf_hub_download
 
 from auth.authroute import router as authrouter 
-from client.clientroute import router as clientrouter
-from admin.adminroute import router as adminrouter
+from routes.clientroute import router as clientrouter
+from routes.adminroute import router as adminrouter
 from vision.occlusion import AdaptiveOcclusionDetector
 from vision.recorder import ContinuousRecorder, IncidentRecorder
 
