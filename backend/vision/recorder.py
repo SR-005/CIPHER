@@ -136,5 +136,8 @@ class IncidentRecorder:
                 print("Post Event Recording Compelete")
 
                 if completedpath and os.path.exists(completedpath):
-                    self.decentralizedworker.submit(safedecentralizedworker, completedpath)
-                    print(f"Decentralized Worker Active- Uploading {completedpath} to IPFS")
+                    if getattr(config, "blockchain", True):
+                        self.decentralizedworker.submit(safedecentralizedworker, completedpath)
+                        print(f"Decentralized Worker Active- Uploading {completedpath} to IPFS")
+                    else:
+                        print(f"[Test Mode] Blockchain disabled. Local clip saved: {completedpath}")
