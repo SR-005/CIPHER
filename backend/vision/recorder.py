@@ -37,25 +37,43 @@ class ContinuousRecorder:
         os.makedirs(self.outputdirectory, exist_ok=True)
 
     def writeframes(self,frame):
-        currenttime=time.time()
+        if frame is None or frame.size==0:
+            return
 
-        #initialize segment if not already started or rotate segment if the segment time is reacheed
-        if self.writer is None or (currenttime-self.currentsegemntstart>=self.segmentduration):
+        
+        currenttime=time.time()
+        height,width,_=frame.shape
+        incomingframesize=(width,height)
+
+        #rotate if uninitialized, duration expired, or stream resolution changed
+        if (
+            self.writer is None
+            or not self.writer.isOpened()
+            or (currenttime-self.currentsegemntstart>=self.segmentduration)
+            or (self.framesize!=incomingframesize)
+        ):
             self._rotatesegment(frame,currenttime)
 
-        if self.writer is not None:
+        if self.writer is not None and self.writer.isOpened():
             self.writer.write(frame)
 
     def _rotatesegment(self,frame,currenttime):
         if self.writer is not None:
             self.writer.release()
+            self.writer=None
 
         height,width,_=frame.shape               #set video height and width same as labelled video height and width
         timestamp=datetime.datetime.now().strftime("%Y%m%d_%H%M%S")         #set timestamp in the video recording
         archivepath=os.path.join(self.outputdirectory, f"archive_{timestamp}.mp4")
 
         fourcc=cv2.VideoWriter_fourcc(*'mp4v')          #fourcc is an indentifier which tells the system which compression algorithm to apply            
-        self.writer=cv2.VideoWriter(archivepath, fourcc, 15.0, (width,height))    #declaring parameters of videowriter- where to save, how to save etc
+        writer=cv2.VideoWriter(archivepath, fourcc, 15.0, (width,height))    #declaring parameters of videowriter- where to save, how to save etc
+        if not writer.isOpened():
+            print(f"[NVR Error] FFmpeg failed to open {archivepath}. Check disk space or folder locks.")
+            self.writer=None
+            return
+
+        self.writer=writer
         self.currentsegemntstart=currenttime
         print("New Recording Segment Initialized [NVR]")
 
