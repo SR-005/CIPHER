@@ -4,6 +4,7 @@ import threading
 import time
 import queue
 import os
+import gc
 from fastapi.responses import FileResponse
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -86,8 +87,17 @@ def streamreaderthread():
             capture=cv2.VideoCapture(config.cameraurl)  
             continue
 
-        success,frame=capture.read()            #if camera feed is available: read the frame
-        
+        #try and check if read is success, else print message
+        try:
+            success,frame=capture.read()            #if camera feed is available: read the frame
+        except cv2.error as e:
+            print(f"OpenCV read error: {e}. Re-establishing stream...")
+            capture.release()
+            gc.collect()
+            time.sleep(1)
+            capture=cv2.VideoCapture(config.cameraurl)
+            continue
+
         if not success:
             print("Dropped Frame. Re-establishing the stream")
             capture.release()
