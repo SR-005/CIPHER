@@ -95,7 +95,7 @@ class IncidentRecorder:
         timesincelastincident=currenttime-self.lastrecordingendtime
 
         #if any event is happening and if its not already recording then, save pre event clips
-        if self.consecutivehits>=self.requiredhits  and not self.isrecording and (timesincelastincident > config.cooldowntime):
+        if self.consecutivehits>=config.requiredhits  and not self.isrecording and (timesincelastincident > config.cooldowntime):
             print("Incident Detected- Stitching up and saving the clips")
             self.isrecording=True
             self.posteventcounter=0
