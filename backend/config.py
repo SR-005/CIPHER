@@ -18,3 +18,5 @@ requiredhits=2
 # Occlusion Detection
 caliberationframes=60
 occlussiontriggerframes=20
+
+blockchain=False
