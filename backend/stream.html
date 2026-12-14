@@ -115,10 +115,11 @@
     <script>
         const host = location.host;
 
-        // 1. Video WebSocket Stream
+        // 1. Video WebSocket Stream (with ObjectURL cleanup)
         const videoWs = new WebSocket(`ws://${host}/ws/video`);
         const img = document.getElementById("videostream");
         const videoStatus = document.getElementById("video-status");
+        let lastObjectUrl = null;
 
         videoWs.onopen = () => {
             videoStatus.innerText = "ONLINE (30 FPS)";
@@ -126,10 +127,20 @@
         videoWs.onclose = () => {
             videoStatus.innerText = "OFFLINE";
             videoStatus.style.color = "#ff3333";
+            if (lastObjectUrl) {
+                URL.revokeObjectURL(lastObjectUrl);
+                lastObjectUrl = null;
+            }
         };
         videoWs.onmessage = (event) => {
             const blob = event.data instanceof Blob ? event.data : new Blob([event.data], { type: "image/jpeg" });
-            img.src = URL.createObjectURL(blob);
+            const newUrl = URL.createObjectURL(blob);
+            img.src = newUrl;
+
+            if (lastObjectUrl) {
+                URL.revokeObjectURL(lastObjectUrl);
+            }
+            lastObjectUrl = newUrl;
         };
 
         // 2. Alert Audio Synthesis (Browser Native Chime)

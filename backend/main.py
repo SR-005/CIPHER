@@ -2,20 +2,29 @@ import cv2
 import asyncio
 import threading
 import time
-import datetime
 import queue
 import os
-import numpy as np
-from collections import deque
+import gc
+import torch
 from fastapi.responses import FileResponse
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from ultralytics import YOLO
 from huggingface_hub import hf_hub_download
 
+#authentication route import
 from auth.authroute import router as authrouter 
-from client.clientroute import router as clientrouter
-from admin.adminroute import router as adminrouter
+
+#client and admin route import
+from routes.clientroute import router as clientrouter
+from routes.adminroute import router as adminrouter
+
+#vision pipeline function imports
+from vision.occlusion import AdaptiveOcclusionDetector
+from vision.recorder import ContinuousRecorder, IncidentRecorder
+from vision.poseanalyzer import PoseThreatAnalyzer
+
+import config
 
 app=FastAPI(title="CIPHER")
 
@@ -34,71 +43,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-cameraurl="http://127.0.0.1:5001/"      #url of the live stream. code from camsimulation.py
 currentframebytes=None
 maineventloop=None
-
-preeventtime=8
-posteventtime=8
-preeventframes=int(preeventtime * 15.0)      #seconds * target FPS
-posteventframes=int(posteventtime * 15.0)      #seconds * target FPS
-framebuffer=deque(maxlen=preeventframes)
-isrecording=False
-posteventcounter=0
-videowriter=None
-lastrecordingendtime=0.0
-activeincidentpath=None
-cooldowntime=5
-
-#for incident clips storage
-os.makedirs("incidents", exist_ok=True)
-
 rawframequeue=queue.Queue(maxsize=1)
+
+# Select GTX 1650 (CUDA device 0) if available
+device=0 if torch.cuda.is_available() else "cpu"
 
 '''modelpath=hf_hub_download(repo_id="Subh775/Threat-Detection-YOLOv8n", filename="weights/best.pt")
 model=YOLO(modelpath)    #initializing model'''
 
-model=YOLO("yolov8s.pt")
+posemodel=YOLO("yolov8n-pose.pt")
 
-class ContinuousRecorder:
-    def __init__(self, outputdirectory: str="recordings/", segmentduration: int=120, fps: float=30.0):
-        self.outputdirectory=outputdirectory
-        self.segmentduration=segmentduration
-        self.fps=fps
-        self.writer=None
-        self.currentsegemntstart=0.0
-        self.framesize=None
-        os.makedirs(outputdirectory, exist_ok=True)
+threatmodelpath=hf_hub_download(repo_id="Subh775/Threat-Detection-YOLOv8n", filename="weights/best.pt")
+threatmodel=YOLO(threatmodelpath)
+#threatmodel=YOLO("yolov8s.pt")
 
-    def writeframes(self,frame):
-        currenttime=time.time()
-
-        #initialize segment if not already started or rotate segment if the segment time is reacheed
-        if self.writer is None or (currenttime-self.currentsegemntstart>=self.segmentduration):
-            self._rotatesegment(frame,currenttime)
-
-        if self.writer is not None:
-            self.writer.write(frame)
-
-    def _rotatesegment(self,frame,currenttime):
-        if self.writer is not None:
-            self.writer.release()
-
-        height,width,_=frame.shape               #set video height and width same as labelled video height and width
-        timestamp=datetime.datetime.now().strftime("%Y%m%d_%H%M%S")         #set timestamp in the video recording
-        archivepath=os.path.join(self.outputdirectory, f"archive_{timestamp}.mp4")
-
-        fourcc=cv2.VideoWriter_fourcc(*'mp4v')          #fourcc is an indentifier which tells the system which compression algorithm to apply            
-        self.writer=cv2.VideoWriter(archivepath, fourcc, 15.0, (width,height))    #declaring parameters of videowriter- where to save, how to save etc
-        self.currentsegemntstart=currenttime
-        print("New Recording Segment Initialized [NVR]")
-
-    def release(self):
-        if self.writer is not None:
-            self.writer.release()
-            self.writer=None
-
-recorder=ContinuousRecorder()
+print(f"[CIPHER] Both models loaded on {'GPU (0)' if device==0 else 'CPU'}")
 
 class ConnectionManager:
     def __init__(self):
@@ -128,25 +89,36 @@ def dispatchalert(payload: dict):
     if maineventloop is not None and maineventloop.is_running():
         asyncio.run_coroutine_threadsafe(alertmanager.broadcast(payload), maineventloop)
 
+
 #Producer Thread: Pulls frames from the camera and places them onto the queue
 def streamreaderthread():
     global rawframequeue
-    capture=cv2.VideoCapture(cameraurl) 
+    recorder=ContinuousRecorder()
+    capture=cv2.VideoCapture(config.cameraurl) 
     
     while True:
         if not capture.isOpened():                      #if no video feed is available
             print("The Camera is not Connected. Retrying in 1s")
             time.sleep(1)    
-            capture=cv2.VideoCapture(cameraurl)  
+            capture=cv2.VideoCapture(config.cameraurl)  
             continue
 
-        success,frame=capture.read()            #if camera feed is available: read the frame
-        
+        #try and check if read is success, else print message
+        try:
+            success,frame=capture.read()            #if camera feed is available: read the frame
+        except cv2.error as e:
+            print(f"OpenCV read error: {e}. Re-establishing stream...")
+            capture.release()
+            gc.collect()
+            time.sleep(1)
+            capture=cv2.VideoCapture(config.cameraurl)
+            continue
+
         if not success:
             print("Dropped Frame. Re-establishing the stream")
             capture.release()
             time.sleep(1)
-            capture=cv2.VideoCapture(cameraurl)
+            capture=cv2.VideoCapture(config.cameraurl)
             continue
 
         recorder.writeframes(frame)   #calling the recording class for recording raw footage to NVR
@@ -162,61 +134,16 @@ def streamreaderthread():
         except queue.Full:
             pass
 
-#occlusiondetection
-class AdaptiveOcclusionDetector:
-    def __init__(self, calibrationframes: int=60):
-        self.calibrationframes=calibrationframes
-        self.iscalibrated=False
-
-        #Baseline Data Accumulaters(During Warmup)
-        self._collectedstddevs=[]
-        self._collectedlaplacians=[]
-
-        self.baselinestddevs=1.0
-        self.baselinelaplacians=1.0
-
-    def update(self, frame) -> tuple[bool, float, float]:
-        resized=cv2.resize(frame, (320,180))                    #reducing the size of each frames
-        gray=cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)          #converting frames to grayscale
-
-        _, stddev=cv2.meanStdDev(gray)
-        currentstd=float(stddev[0][0])
-
-        laplacianmatrix=cv2.Laplacian(gray, cv2.CV_64F)
-        currentlap=float(laplacianmatrix.var())
-
-        if not self.iscalibrated:
-            self._collectedstddevs.append(currentstd)
-            self._collectedlaplacians.append(currentlap)
-
-            if len(self._collectedstddevs)>=self.calibrationframes:
-                self.baselinestddevs=max(float(np.mean(self._collectedstddevs)), 1.0)
-                self.baselinelaplacians=max(float(np.mean(self._collectedlaplacians)), 1.0)
-                self.iscalibrated=True
-            return False, 1.0, 1.0
-
-        #calculate the relative difference of current and baseline values
-        contrastratio=currentstd/self.baselinestddevs
-        sharpnessratio=currentlap/self.baselinelaplacians
-
-        isoccluded=(contrastratio<0.25) and (sharpnessratio<0.25)
-
-        if not isoccluded:
-            alpha=0.005
-            self.baselinestddevs=(alpha*currentstd)+((1.0-alpha)*self.baselinestddevs)
-            self.baselinelaplacians=(alpha*currentlap)+((1.0-alpha)*self.baselinelaplacians)
-        return isoccluded,contrastratio,sharpnessratio
 
 #Consumer Thread: Pulls the latest frames from the Queue and runs Yolo Inference
 def inferenceworkerthread():
-    global currentframebytes, isrecording, posteventcounter, videowriter, activeincidentpath, timesincelastincident, lastrecordingendtime
-
-    consecutivehits=0
+    global currentframebytes
     requiredhits=2
 
-    occlusiondetector=AdaptiveOcclusionDetector(calibrationframes=60)
+    occlusiondetector=AdaptiveOcclusionDetector()
+    incidentrecorder=IncidentRecorder(dispatchalert)
+    poseanalyzer=PoseThreatAnalyzer()
     occlusioncounter=0
-    occlusiontriggerframes=20
     
     while True:
         try:
@@ -225,8 +152,7 @@ def inferenceworkerthread():
             continue
 
         isoccluded,contrastratio,sharpnessratio=occlusiondetector.update(frame)
-        #print(f"Contrast Ratio: {contrastratio}, \t Sharpness Ratio: {sharpnessratio}")
-
+        
         if occlusiondetector.iscalibrated:
             if isoccluded:
                 occlusioncounter=occlusioncounter+1
@@ -234,11 +160,96 @@ def inferenceworkerthread():
             else:
                 occlusioncounter=0
 
-        #YOLO Proccessing here
-        result=model(frame, classes=67, conf=0.60, imgsz=640, verbose=False)      #classes=[0] targets persons only, verbose=False suppresses thinking logs
-        labelledframe=result[0].plot()
 
-        framebuffer.append(labelledframe)           #continuosly push the frame into the frame buffer inorder to roll pre-event clips
+        labelledframe=frame.copy()
+        frameheight,framewidth,_=frame.shape
+        hasthreat=False
+
+        poseresults=posemodel(frame, conf=0.45, device=device, imgsz=640, verbose=False)      #classes=[0] targets persons only, verbose=False suppresses thinking logs
+
+        if poseresults[0].keypoints is not None and len(poseresults[0].keypoints.data)>0:
+            personboxes=poseresults[0].boxes.xyxy.cpu().numpy().astype(int)
+            for idx,personkpts in enumerate(poseresults[0].keypoints.data):
+                #Scale crop radius dynamically from person height (clamped between 90px and 220px)
+                px1,py1,px2,py2=personboxes[idx]
+                pheight=py2-py1
+                halfbox=max(90, min(220, int(pheight*0.24)))
+
+                #(elbow_idx, wrist_idx): (7,9)=Left Arm, (8,10)=Right Arm
+                for elbowidx,wristidx in [(7,9),(8,10)]:
+                    wx,wy,wconf=personkpts[wristidx].cpu().numpy()
+                    if wconf<0.45:
+                        continue
+
+                    ex,ey,econf=personkpts[elbowidx].cpu().numpy()
+
+                    #Shift crop center forward from wrist along forearm vector toward held object
+                    if econf>=0.45:
+                        cx=int(wx+0.35*(wx-ex))
+                        cy=int(wy+0.35*(wy-ey))
+                    else:
+                        cx,cy=int(wx),int(wy)
+
+                    cropx1=max(0,cx-halfbox)
+                    cropy1=max(0,cy-halfbox)
+                    cropx2=min(framewidth,cx+halfbox)
+                    cropy2=min(frameheight,cy+halfbox)
+
+                    handcrop=frame[cropy1:cropy2,cropx1:cropx2]
+                    if handcrop.size==0:
+                        continue
+
+                    croparea=(cropx2-cropx1)*(cropy2-cropy1)
+                    cv2.rectangle(labelledframe, (cropx1,cropy1), (cropx2,cropy2), (255,180,0), 2)
+
+                    #run the threat analysis model on the cropped part
+                    threatresults=threatmodel(handcrop, classes=None, conf=config.confidence, device=device, imgsz=320, verbose=False)      #classes=[0] targets persons only, verbose=False suppresses thinking logs
+                    threatboxes=threatresults[0].boxes
+
+                    for tbox in threatboxes:
+                        tx1,ty1,tx2,ty2=tbox.xyxy[0].cpu().numpy().astype(int)
+                        boxarea=(tx2-tx1)*(ty2-ty1)
+
+                        #Reject oversized false positives that span most of the torso/body
+                        if croparea>0 and (boxarea/croparea)>0.65:
+                            continue
+
+                        hasthreat=True
+                        classid=int(tbox.cls[0])
+                        confidence=float(tbox.conf[0])
+                        classname=threatmodel.names[classid]
+
+                        fullx1=tx1+cropx1
+                        fully1=ty1+cropy1
+                        fullx2=tx2+cropx1
+                        fully2=ty2+cropy1
+
+                        print(f"[CIPHER ALERT] {classname} ({classid}) inside person ROI | conf: {confidence:.2f}")
+                        cv2.rectangle(labelledframe, (fullx1,fully1), (fullx2,fully2), (0,0,255), 2)
+                        cv2.putText(labelledframe, f"{classname} {confidence:.2f}",
+                                    (fullx1, max(20, fully1-8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,255), 2)
+                                    
+
+            hasposealert,posealerts=poseanalyzer.update(personboxes, poseresults[0].keypoints.data)
+            if hasposealert:
+                hasthreat=True
+                for ax1,ay1,ax2,ay2,reason,prob in posealerts:
+                    print(f"[CIPHER POSE ALERT] {reason} | prob: {prob:.2f}")
+                    cv2.rectangle(labelledframe, (ax1,ay1), (ax2,ay2), (0,140,255), 2)
+                    cv2.putText(labelledframe, f"{reason} {prob:.2f}",
+                                (ax1, max(20, ay1-10)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,140,255), 2)
+        else:
+            poseanalyzer.prevtracks=[]
+                
+        incidentrecorder.update(labelledframe, hasthreat)
+
+        #Compress and push to WebSocket stream
+        _,buffer=cv2.imencode('.jpg', labelledframe)
+        currentframebytes=buffer.tobytes()
+
+        '''#YOLO Proccessing here
+        result=model(frame, classes=config.targetclass, conf=config.confidence, imgsz=640, verbose=False)      #classes=[0] targets persons only, verbose=False suppresses thinking logs
+        labelledframe=result[0].plot()
 
         boxes=result[0].boxes                   #check if there is any event happening
         for box in result[0].boxes:
@@ -247,59 +258,11 @@ def inferenceworkerthread():
             classname=model.names[classid]
             print(f"Detected: {classname} ({classid}) with {confidence:.2f} confidence")
 
-        hasthreat=len(boxes)>0        
-        if len(boxes)>0:
-            consecutivehits=consecutivehits+1
-        else:
-            consecutivehits=0
-
-        currenttime=time.time()
-        timesincelastincident=currenttime-lastrecordingendtime
-
-        #if any event is happening and if its not already recording then, save pre event clips
-        if consecutivehits>=requiredhits  and not isrecording and (timesincelastincident > cooldowntime):
-            print("Incident Detected- Stitching up and saving the clips")
-            isrecording=True
-            posteventcounter=0
-
-            timestamp=datetime.datetime.now().strftime("%Y%m%d_%H%M%S")         #set timestamp in the video recording
-            activeincidentpath=os.path.join("incidents", f"incident_{timestamp}.mp4")
-
-            fourcc=cv2.VideoWriter_fourcc(*'mp4v')          #fourcc is an indentifier which tells the system which compression algorithm to apply
-            height,width,_=labelledframe.shape              #set video height and width same as labelled video height and width
-            videowriter=cv2.VideoWriter(activeincidentpath, fourcc, 15.0, (width,height))    #declaring parameters of videowriter- where to save, how to save etc
-
-            #dump already recorded frames into filename as pre-event footage
-            for bufferedframe in framebuffer:
-                videowriter.write(bufferedframe)
-            print("Pre Event Frames are saved!")
-
-            dispatchalert({
-                "event": "INCIDENT_TRIGGERED",
-                "type": "yolomodel alert",
-            })
-
-        #for post event clip saving
-        if isrecording:
-            videowriter.write(labelledframe)
-
-            if hasthreat:
-                posteventcounter=0
-            else:
-                posteventcounter=posteventcounter+1
-
-            if posteventcounter>=posteventframes:   #when the post event queue is full, stop the recording
-                videowriter.release()
-                isrecording=False
-                consecutivehits=0                   #reset hit counter
-                lastrecordingendtime=time.time()    
-                framebuffer.clear()
-                print("Post Event Recording Compelete")
-                activeincidentpath=None
-
+        hasthreat=len(boxes)>0
+        incidentrecorder.update(labelledframe, hasthreat)
         #compressing video frames to JPEG Images
         _,buffer=cv2.imencode('.jpg',labelledframe)
-        currentframebytes=buffer.tobytes()
+        currentframebytes=buffer.tobytes()'''
 
 
 @app.on_event("startup")
