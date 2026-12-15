@@ -24,8 +24,7 @@ def cameracapturethread():
             time.sleep(0.01)    
             continue
 
-        mirroredframe=cv2.flip(frame, 1)
-        ret,buffer=cv2.imencode('.jpg',mirroredframe ,encodeparameters)
+        ret,buffer=cv2.imencode('.jpg',frame ,encodeparameters)
         if ret:
             with lock:
                 latestframebytes=buffer.tobytes()
